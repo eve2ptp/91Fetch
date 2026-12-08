@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlparse
 import base64
 import json
 import os
+import random
 import re
 import socket
 import uuid
@@ -130,25 +131,99 @@ class CookieRequest(BaseModel):
     content: str
 
 
+class CaptchaCheckRequest(BaseModel):
+    sid: str
+    x: float = Field(..., allow_inf_nan=False)
+    track: list[list[float | int]] = Field(default_factory=list)
+    dv: str = ""
+
+
 class LoginRequest(BaseModel):
     sid: str
     username: str
     password: str
-    captcha: str
+    captcha: str = ""
 
 
-# 浏览器内直接登录站点时使用的临时会话（绑定验证码图片），10 分钟过期
-_login_sessions: dict[str, tuple[float, httpx.Client]] = {}
+@dataclass
+class _LoginSession:
+    created_at: float
+    client: object
+    login_url: str
+    form_action: str
+    mode: Literal["slider", "image"] = "slider"
+    passed: bool = False
+    closed: bool = False
+    lock: Lock = field(default_factory=Lock)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.client.close()
+
+
+# 浏览器内直接登录站点时使用的临时会话（绑定验证挑战），10 分钟过期
+_login_sessions: dict[str, _LoginSession] = {}
 _login_sessions_lock = Lock()
 LOGIN_SESSION_TTL_SECONDS = 600.0
 
 
-def _expire_login_sessions() -> None:
+def _pop_expired_login_sessions() -> list[_LoginSession]:
+    """须在持有 _login_sessions_lock 时调用；返回需在锁外关闭的过期会话。"""
     now = time()
-    expired = [sid for sid, (created, _) in _login_sessions.items() if now - created > LOGIN_SESSION_TTL_SECONDS]
-    for sid in expired:
-        _, client = _login_sessions.pop(sid)
-        client.close()
+    expired_sids = [
+        sid for sid, entry in _login_sessions.items()
+        if now - entry.created_at > LOGIN_SESSION_TTL_SECONDS
+    ]
+    return [_login_sessions.pop(sid) for sid in expired_sids]
+
+
+def _close_login_sessions(entries: list[_LoginSession]) -> None:
+    for entry in entries:
+        with entry.lock:
+            entry.close()
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+def _parse_login_page(html: str, page_url: str) -> tuple[Literal["slider", "image"], str]:
+    """检测目标站登录页的验证码模式（滑块拼图或旧版字符图）及表单提交地址。"""
+    soup = BeautifulSoup(html, "html.parser")
+    form = soup.find("form", id="loginForm") or soup.find("form", attrs={"name": "loginForm"})
+    action = form.get("action") if form and form.get("action") else page_url
+    form_action = urljoin(page_url, str(action))
+    if "slider_captcha.php" in html.lower() or soup.find(id="sl_wrap") is not None:
+        return "slider", form_action
+    return "image", form_action
+
+
+def _is_logged_in_html(html: str) -> bool:
+    lowered = html.lower()
+    return "logout" in lowered or "退出" in html or "登出" in html
+
+
+def _extract_login_error(html: str, mode: Literal["slider", "image"] = "slider") -> str:
+    """精确提取站点登录页错误提示框内容，避免把页面模板中的验证码标签误判为验证码错误。"""
+    soup = BeautifulSoup(html, "html.parser")
+    error_texts: list[str] = []
+    for node in soup.select(".errorbox, .alert-danger, .alert-error, .error-msg"):
+        text = " ".join(node.get_text(" ", strip=True).split())
+        if text and text not in error_texts:
+            error_texts.append(text)
+    if error_texts:
+        detail = "；".join(error_texts)
+        lowered = detail.lower()
+        if "验证码" in detail or "captcha" in lowered or "滑块" in detail:
+            if mode == "slider":
+                return "登录失败：滑块验证未通过或已失效，请重新拖动验证"
+            return "登录失败：验证码错误"
+        if len(detail) > 120:
+            detail = detail[:120] + "…"
+        return f"登录失败：{detail}"
+    return "登录失败，请检查用户名和密码后重试"
 
 
 def app_cookies() -> dict[str, str]:
@@ -842,68 +917,201 @@ def account_status() -> dict:
 
 
 @app.get("/api/account/captcha")
-def account_captcha() -> dict:
-    """新建登录会话并返回绑定该会话的验证码图片。"""
+def account_captcha(sid: str | None = None) -> dict:
+    """新建或刷新登录会话的验证挑战（支持滑块拼图验证，并兼容旧版字符验证码）。"""
     config = SiteConfig.load(CONFIG_PATH)
-    # 复用带限速和重试的会话客户端：站点时常瞬断 TLS 连接，裸 httpx 单次请求会直接失败
-    session = build_client(config, {})
-    try:
-        session.get(urljoin(config.base_url, "/login.php"))
-        image = session.get(urljoin(config.base_url, "/captcha.php"))
-        image.raise_for_status()
-    except (httpx.HTTPError, RuntimeError):
-        session.close()
-        raise HTTPException(502, "获取验证码失败，请稍后重试")
-    sid = uuid.uuid4().hex[:12]
+    entry: _LoginSession | None = None
+    reused = False
+
     with _login_sessions_lock:
-        _expire_login_sessions()
-        _login_sessions[sid] = (time(), session)
-    mime = image.headers.get("content-type", "image/png").split(";")[0]
-    return {"sid": sid, "image": f"data:{mime};base64,{base64.b64encode(image.content).decode()}"}
+        expired = _pop_expired_login_sessions()
+        if sid and sid in _login_sessions:
+            entry = _login_sessions[sid]
+            reused = True
+    _close_login_sessions(expired)
+
+    if entry is None:
+        session = build_client(config, {})
+        try:
+            login_response = session.get(urljoin(config.base_url, "/login.php"))
+            login_response.raise_for_status()
+        except (httpx.HTTPError, RuntimeError):
+            session.close()
+            raise HTTPException(502, "获取登录页失败，请稍后重试")
+        login_url = str(login_response.url)
+        mode, form_action = _parse_login_page(login_response.text, login_url)
+        sid = uuid.uuid4().hex[:12]
+        entry = _LoginSession(
+            created_at=time(),
+            client=session,
+            login_url=login_url,
+            form_action=form_action,
+            mode=mode,
+        )
+
+    assert sid is not None
+    with entry.lock:
+        if entry.closed:
+            return account_captcha(sid=None)
+        entry.passed = False
+        entry.created_at = time()
+        try:
+            if entry.mode == "slider":
+                challenge_url = urljoin(entry.login_url, f"slider_captcha.php?a=new&_={int(time() * 1000)}")
+                challenge = entry.client.get(challenge_url, headers={"Referer": entry.login_url})
+                challenge.raise_for_status()
+                payload = challenge.json()
+                if not payload.get("ok"):
+                    raise RuntimeError(str(payload.get("msg") or "加载滑块验证失败"))
+                result = {
+                    "mode": "slider",
+                    "sid": sid,
+                    "w": int(payload.get("w", 320)),
+                    "h": int(payload.get("h", 160)),
+                    "p": int(payload.get("p", 60)),
+                    "y": int(payload.get("y", 0)),
+                    "bg": str(payload.get("bg", "")),
+                    "piece": str(payload.get("piece", "")),
+                }
+            else:
+                image = entry.client.get(
+                    urljoin(entry.login_url, "captcha.php"),
+                    headers={"Referer": entry.login_url},
+                )
+                image.raise_for_status()
+                mime = image.headers.get("content-type", "image/png").split(";")[0]
+                result = {
+                    "mode": "image",
+                    "sid": sid,
+                    "image": f"data:{mime};base64,{base64.b64encode(image.content).decode()}",
+                }
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            if reused:
+                with _login_sessions_lock:
+                    _login_sessions.pop(sid, None)
+                entry.close()
+                # 远端会话可能已失效，自动回退新建一次会话
+                return account_captcha(sid=None)
+            entry.close()
+            detail = f"获取验证码失败：{exc}" if isinstance(exc, RuntimeError) else "获取验证码失败，请稍后重试"
+            raise HTTPException(502, detail)
+
+    if not reused:
+        with _login_sessions_lock:
+            _login_sessions[sid] = entry
+    return result
+
+
+@app.post("/api/account/captcha/check")
+def account_captcha_check(request: CaptchaCheckRequest) -> dict:
+    """将用户手动拖动滑块的轨迹提交给目标站校验，并保留同一会话用于后续登录。"""
+    with _login_sessions_lock:
+        expired = _pop_expired_login_sessions()
+        entry = _login_sessions.get(request.sid)
+    _close_login_sessions(expired)
+
+    if entry is None:
+        raise HTTPException(400, "验证会话已过期，请刷新滑块后重试")
+
+    with entry.lock:
+        if entry.closed:
+            raise HTTPException(400, "验证会话已过期，请刷新滑块后重试")
+        if entry.mode != "slider":
+            raise HTTPException(400, "当前登录页未使用滑块验证")
+        check_url = urljoin(entry.login_url, "slider_captcha.php?a=check")
+        headers = {"Referer": entry.login_url}
+        origin = _origin_of(entry.login_url)
+        if origin:
+            headers["Origin"] = origin
+        try:
+            response = entry.client.post(
+                check_url,
+                data={
+                    "x": str(request.x),
+                    "track": json.dumps(request.track, separators=(",", ":")),
+                    "dv": request.dv,
+                },
+                headers=headers,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            return {"ok": False, "again": False, "message": "滑块校验请求失败，请重试"}
+
+        ok = bool(payload.get("ok"))
+        again = bool(payload.get("again"))
+        message = str(payload.get("msg") or ("验证通过" if ok else "验证失败，请重试"))
+        entry.passed = ok
+        entry.created_at = time()
+        return {"ok": ok, "again": again, "message": message}
 
 
 @app.post("/api/account/login")
 def account_login(request: LoginRequest) -> dict:
     with _login_sessions_lock:
-        entry = _login_sessions.pop(request.sid, None)
+        expired = _pop_expired_login_sessions()
+        entry = _login_sessions.get(request.sid)
+        consumed = False
+        if entry is not None:
+            if entry.mode == "slider" and not entry.passed:
+                consumed = False
+            elif entry.mode == "image" and not request.captcha.strip():
+                consumed = False
+            else:
+                _login_sessions.pop(request.sid, None)
+                consumed = True
+    _close_login_sessions(expired)
+
     if entry is None:
-        raise HTTPException(400, "验证码会话已过期，请刷新验证码后重试")
-    session = entry[1]
-    config = SiteConfig.load(CONFIG_PATH)
-    fingerprint = uuid.uuid4().hex
-    try:
-        response = session.post(
-            urljoin(config.base_url, "/login.php"),
-            data={
-                "username": request.username,
-                "password": request.password,
-                "fingerprint": fingerprint,
-                "fingerprint2": fingerprint,
-                "captcha_input": request.captcha,
-                "action_login": "Log In",
-                "submit": "提交",
-            },
-            headers={"Referer": urljoin(config.base_url, "/login.php")},
-        )
-    except (httpx.HTTPError, RuntimeError):
-        session.close()
-        return {"ok": False, "message": "网络请求失败，请重试"}
-    html = response.text
-    lowered = html.lower()
-    # BUG FIX (#8): Cookie must be saved BEFORE closing session
-    # If we close first, save_session_cookies() can't read the cookie jar from RateLimitedClient
-    if "logout" in lowered or "退出" in html:
-        count = save_session_cookies(session)
-        session.close()
-        return {"ok": True, "message": "登录成功", "cookie_count": count}
-    if "验证码" in html or "captcha" in lowered:
-        message = "登录失败：验证码错误"
-    elif "密码" in html or "password" in lowered:
-        message = "登录失败：用户名或密码错误"
-    else:
-        message = "登录失败，请检查账号信息后重试"
-    session.close()
-    return {"ok": False, "message": message}
+        raise HTTPException(400, "验证会话已过期，请刷新验证码后重试")
+    if not consumed:
+        if entry.mode == "slider":
+            return {"ok": False, "message": "请先完成滑块验证"}
+        return {"ok": False, "message": "请输入验证码"}
+
+    with entry.lock:
+        if entry.closed:
+            raise HTTPException(400, "验证会话已过期，请刷新验证码后重试")
+        # 目标站 login.php：fingerprint 为 FingerprintJS v1 32 位无符号整型，fingerprint2 为 32 位 hex
+        form_data = {
+            "username": request.username,
+            "password": request.password,
+            "fingerprint": str(random.randint(1_000_000_000, 4_294_967_295)),
+            "fingerprint2": uuid.uuid4().hex,
+            "action_login": "Log In",
+            "submit": "提交",
+        }
+        if entry.mode == "image":
+            form_data["captcha_input"] = request.captcha.strip()
+        headers = {"Referer": entry.login_url}
+        origin = _origin_of(entry.login_url)
+        if origin:
+            headers["Origin"] = origin
+
+        try:
+            response = entry.client.post(
+                entry.form_action,
+                data=form_data,
+                headers=headers,
+            )
+        except (httpx.HTTPError, RuntimeError):
+            entry.close()
+            return {"ok": False, "message": "网络请求失败，请重试"}
+
+        html = response.text
+        if response.status_code >= 400:
+            entry.close()
+            return {"ok": False, "message": f"登录失败：站点返回 HTTP {response.status_code}，请稍后重试或改用导入 Cookie"}
+
+        # Cookie 必须在 close() 之前保存
+        if _is_logged_in_html(html):
+            count = save_session_cookies(entry.client)
+            entry.close()
+            return {"ok": True, "message": "登录成功", "cookie_count": count}
+
+        message = _extract_login_error(html, mode=entry.mode)
+        entry.close()
+        return {"ok": False, "message": message}
 
 
 @app.post("/api/account/cookies")
@@ -941,7 +1149,7 @@ def verify_login() -> dict:
         response = client.get(urljoin(config.base_url, "/"))
         response.raise_for_status()
     html = response.text
-    logged_in = "logout" in html.lower() or "退出" in html
+    logged_in = _is_logged_in_html(html)
     message = "已登录" if logged_in else "Cookie 无效或已过期，请重新登录"
     return {"logged_in": logged_in, "has_cookies": True, "cookie_count": len(cookies), "message": message}
 

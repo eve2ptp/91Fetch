@@ -105,7 +105,9 @@ class RateLimitedClient:
         if delay > 0:
             time.sleep(delay)
 
-    def get(self, url: str) -> httpx.Response:
+    def get(self, url: str, headers: dict | None = None) -> httpx.Response:
+        if headers:
+            return self._request("GET", url, headers=headers)
         return self._request("GET", url)
 
     def post(self, url: str, data: dict | None = None, headers: dict | None = None) -> httpx.Response:

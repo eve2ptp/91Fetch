@@ -7,9 +7,9 @@
   <script>
     document.documentElement.dataset.theme = localStorage.getItem("viewkey-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=24">
+  <link rel="stylesheet" href="/static/styles.css?v=25">
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="/static/app.js?v=24" defer></script>
+  <script src="/static/app.js?v=25" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -148,8 +148,20 @@
               <div class="login-fields">
                 <label class="settings-field" for="accountUsername"><span>用户名</span><input id="accountUsername" autocomplete="off"></label>
                 <label class="settings-field" for="accountPassword"><span>密码</span><input id="accountPassword" type="password" autocomplete="new-password"></label>
-                <div class="settings-field"><span>验证码</span>
-                  <div class="captcha-row">
+                <div class="settings-field"><span>安全验证</span>
+                  <div id="sliderCaptchaWrap" class="slider-wrap">
+                    <div id="sliderStage" class="slider-stage">
+                      <img id="sliderBg" class="slider-bg" alt="">
+                      <img id="sliderPiece" class="slider-piece" alt="">
+                      <button id="sliderReload" class="slider-reload" type="button" title="换一张">换一张</button>
+                    </div>
+                    <div id="sliderBar" class="slider-bar">
+                      <span id="sliderTip" class="slider-tip">按住滑块，把拼图拖到缺口处</span>
+                      <div id="sliderKnob" class="slider-knob" role="slider" tabindex="0" aria-label="拖动滑块完成验证">→</div>
+                    </div>
+                    <div id="sliderMsg" class="slider-msg"></div>
+                  </div>
+                  <div id="imageCaptchaRow" class="captcha-row hidden">
                     <input id="accountCaptcha" maxlength="10" placeholder="输入图片字符">
                     <img id="captchaImage" class="captcha-image" title="看不清？点击刷新" alt="验证码">
                   </div>

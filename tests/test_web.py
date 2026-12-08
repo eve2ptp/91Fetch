@@ -1,6 +1,9 @@
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import httpx
+import respx
 
 from viewkey_batch.web import app, downloaded_keys, pagination_info
 import viewkey_batch.web as web
@@ -16,7 +19,9 @@ def test_web_index_loads():
     assert "91Fetch" in response.text
     assert "下载所选" in response.text
     assert "no-store" in response.headers["cache-control"]
-    assert "app.js?v=24" in response.text
+    assert "app.js?v=25" in response.text
+    assert "sliderCaptchaWrap" in response.text
+    assert "sliderKnob" in response.text
     assert "账号安全" not in response.text
     assert "定时下载" not in response.text
 
@@ -214,6 +219,10 @@ def test_downloaded_filter_ignores_tiny_media_shell(tmp_path, monkeypatch):
 
 
 def test_account_cookie_roundtrip(tmp_path, monkeypatch):
+    config_file = tmp_path / "site.json"
+    example = Path(__file__).resolve().parent.parent / "site.example.json"
+    config_file.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
     monkeypatch.setattr(web, "DATA_DIR", tmp_path)
     monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
 
@@ -247,3 +256,223 @@ def test_parse_cookie_text_supports_netscape(tmp_path, monkeypatch):
     assert web.parse_cookie_text(content) == {"session": "TOKEN"}
     assert web.parse_cookie_text("a=1;b=2") == {"a": "1", "b": "2"}
     assert web.parse_cookie_text("") == {}
+
+
+def _write_test_site_config(tmp_path: Path, base_url: str = "https://example.test") -> Path:
+    config_file = tmp_path / "site.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "base_url": base_url,
+                "category_urls": {"latest": "/v.php"},
+                "author_url": "/uvideos.php?UID={author}",
+                "request_interval": 0,
+                "request_jitter": 0,
+                "backoff_base": 0,
+                "max_retries": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config_file
+
+
+SLIDER_LOGIN_HTML = """
+<html><body>
+<form id="loginForm" name="loginForm" method="post" action="https://example.test/login.php">
+  <label for="name">用户名:</label><input name="username" type="text">
+  <label for="password">密码:</label><input name="password" type="password">
+  <label>验证码:</label>
+  <div id="sl_wrap"></div>
+  <script>var u = 'slider_captcha.php?a=new';</script>
+  <input type="hidden" name="action_login" value="Log In">
+  <input type="submit" name="submit" value="提交">
+</form>
+</body></html>
+"""
+
+
+@respx.mock
+def test_slider_captcha_and_login_flow(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
+    monkeypatch.setattr(web, "_login_sessions", {})
+
+    login_get = respx.get("https://example.test/login.php").mock(
+        return_value=httpx.Response(
+            200,
+            text=SLIDER_LOGIN_HTML,
+            headers={"Set-Cookie": "CLIPSHARE=sess123; path=/"},
+        )
+    )
+    slider_new = respx.get(url__regex=r"^https://example\.test/slider_captcha\.php\?a=new&_=\d+$").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "ok": 1,
+                "w": 320,
+                "h": 160,
+                "p": 60,
+                "y": 42,
+                "bg": "data:image/jpeg;base64,BGDATA",
+                "piece": "data:image/png;base64,PIECEDATA",
+            },
+        )
+    )
+    slider_check = respx.post("https://example.test/slider_captcha.php?a=check").mock(
+        return_value=httpx.Response(200, json={"ok": 1, "msg": "验证通过"})
+    )
+    login_post = respx.post("https://example.test/login.php").mock(
+        return_value=httpx.Response(
+            200,
+            text='<html><a href="logout.php">退出</a></html>',
+            headers={"Set-Cookie": "UID=42; path=/"},
+        )
+    )
+
+    cap = client.get("/api/account/captcha")
+    assert cap.status_code == 200
+    cap_data = cap.json()
+    assert cap_data["mode"] == "slider"
+    assert cap_data["w"] == 320 and cap_data["h"] == 160 and cap_data["p"] == 60 and cap_data["y"] == 42
+    assert cap_data["bg"] == "data:image/jpeg;base64,BGDATA"
+    assert cap_data["piece"] == "data:image/png;base64,PIECEDATA"
+    sid = cap_data["sid"]
+    assert login_get.call_count == 1
+    assert slider_new.call_count == 1
+
+    # 未完成滑块验证直接提交登录会被拦下且保留会话
+    blocked = client.post("/api/account/login", json={"sid": sid, "username": "alice", "password": "secret"})
+    assert blocked.status_code == 200
+    assert blocked.json()["ok"] is False
+    assert "滑块" in blocked.json()["message"]
+    assert sid in web._login_sessions
+    assert login_post.call_count == 0
+
+    # 完成滑块验证
+    chk = client.post(
+        "/api/account/captcha/check",
+        json={"sid": sid, "x": 128.5, "track": [[0, 0, 0], [180, 128.5, 2]], "dv": "eyJwdCI6Im1vdXNlIn0"},
+    )
+    assert chk.status_code == 200
+    assert chk.json() == {"ok": True, "again": False, "message": "验证通过"}
+    assert slider_check.call_count == 1
+    check_body = slider_check.calls[0].request.content.decode("utf-8")
+    assert "x=128.5" in check_body
+    assert "dv=eyJwdCI6Im1vdXNlIn0" in check_body
+    assert slider_check.calls[0].request.headers.get("referer") == "https://example.test/login.php"
+    assert slider_check.calls[0].request.headers.get("origin") == "https://example.test"
+
+    # 滑块通过后正式登录
+    res = client.post("/api/account/login", json={"sid": sid, "username": "alice", "password": "secret"})
+    assert res.status_code == 200
+    assert res.json()["ok"] is True
+    assert res.json()["cookie_count"] >= 2
+    assert sid not in web._login_sessions
+    assert login_post.call_count == 1
+    post_body = login_post.calls[0].request.content.decode("utf-8")
+    assert "captcha_input=" not in post_body
+    assert "username=alice" in post_body
+    assert "action_login=Log+In" in post_body
+    cookies = web.app_cookies()
+    assert cookies["CLIPSHARE"] == "sess123"
+    assert cookies["UID"] == "42"
+
+
+@respx.mock
+def test_slider_captcha_refresh_reuses_session_and_retry(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "_login_sessions", {})
+
+    login_get = respx.get("https://example.test/login.php").mock(
+        return_value=httpx.Response(200, text=SLIDER_LOGIN_HTML, headers={"Set-Cookie": "CLIPSHARE=s1; path=/"})
+    )
+    slider_new = respx.get(url__regex=r"^https://example\.test/slider_captcha\.php\?a=new&_=\d+$").mock(
+        return_value=httpx.Response(
+            200,
+            json={"ok": 1, "w": 320, "h": 160, "p": 60, "y": 30, "bg": "data:bg", "piece": "data:pc"},
+        )
+    )
+    respx.post("https://example.test/slider_captcha.php?a=check").mock(
+        return_value=httpx.Response(200, json={"ok": 0, "again": 0, "msg": "请对准缺口"})
+    )
+
+    first = client.get("/api/account/captcha").json()
+    sid = first["sid"]
+    fail = client.post("/api/account/captcha/check", json={"sid": sid, "x": 10, "track": [[0, 0, 0]], "dv": ""}).json()
+    assert fail == {"ok": False, "again": False, "message": "请对准缺口"}
+    assert sid in web._login_sessions
+
+    # 换一张复用同一会话，不重复请求 /login.php
+    second = client.get(f"/api/account/captcha?sid={sid}").json()
+    assert second["sid"] == sid
+    assert login_get.call_count == 1
+    assert slider_new.call_count == 2
+
+
+@respx.mock
+def test_login_error_extracts_errorbox_without_false_captcha_error(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "_login_sessions", {})
+
+    respx.get("https://example.test/login.php").mock(return_value=httpx.Response(200, text=SLIDER_LOGIN_HTML))
+    respx.get(url__regex=r"^https://example\.test/slider_captcha\.php\?a=new&_=\d+$").mock(
+        return_value=httpx.Response(
+            200,
+            json={"ok": 1, "w": 320, "h": 160, "p": 60, "y": 20, "bg": "data:bg", "piece": "data:pc"},
+        )
+    )
+    respx.post("https://example.test/slider_captcha.php?a=check").mock(
+        return_value=httpx.Response(200, json={"ok": 1, "msg": "验证通过"})
+    )
+    # 响应页同时包含登录表单本身的“验证码/slider_captcha.php”以及真实的密码错误提示框
+    wrong_pw_html = SLIDER_LOGIN_HTML.replace(
+        "<body>", '<body><div class="errorbox">无效的用户名或密码</div>'
+    )
+    respx.post("https://example.test/login.php").mock(return_value=httpx.Response(200, text=wrong_pw_html))
+
+    sid = client.get("/api/account/captcha").json()["sid"]
+    assert client.post("/api/account/captcha/check", json={"sid": sid, "x": 100, "track": [], "dv": ""}).json()["ok"]
+    res = client.post("/api/account/login", json={"sid": sid, "username": "alice", "password": "wrong"}).json()
+    assert res["ok"] is False
+    assert "用户名或密码" in res["message"]
+    assert "验证码" not in res["message"]
+
+    # 没有任何 errorbox 时，也不应把页面里的验证码标签误判为验证码错误
+    assert web._extract_login_error(SLIDER_LOGIN_HTML, mode="slider") == "登录失败，请检查用户名和密码后重试"
+    assert "滑块" in web._extract_login_error(
+        '<div class="errorbox">无效的验证码,请重试</div>', mode="slider"
+    )
+
+
+@respx.mock
+def test_legacy_image_captcha_fallback_still_works(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
+    monkeypatch.setattr(web, "_login_sessions", {})
+
+    legacy_html = '<form id="loginForm" method="post" action="/login.php"><input name="captcha_input"><img src="/captcha.php"></form>'
+    respx.get("https://example.test/login.php").mock(return_value=httpx.Response(200, text=legacy_html))
+    respx.get("https://example.test/captcha.php").mock(
+        return_value=httpx.Response(200, content=b"\x89PNGfake", headers={"Content-Type": "image/png"})
+    )
+    login_post = respx.post("https://example.test/login.php").mock(
+        return_value=httpx.Response(200, text='<a href="logout.php">登出</a>', headers={"Set-Cookie": "UID=7; path=/"})
+    )
+
+    cap = client.get("/api/account/captcha").json()
+    assert cap["mode"] == "image"
+    assert cap["image"].startswith("data:image/png;base64,")
+
+    res = client.post(
+        "/api/account/login",
+        json={"sid": cap["sid"], "username": "bob", "password": "pw", "captcha": "AB12"},
+    ).json()
+    assert res["ok"] is True
+    assert "captcha_input=AB12" in login_post.calls[0].request.content.decode("utf-8")

@@ -26,6 +26,25 @@ const state = {
   jobId: null,
   jobTimer: null,
   captchaSid: null,
+  captchaMode: "slider",
+  captchaRequest: 0,
+  slider: {
+    w: 320,
+    h: 160,
+    p: 60,
+    y: 0,
+    maxX: 260,
+    cur: 0,
+    drag: false,
+    sx: 0,
+    sy: 0,
+    t0: 0,
+    track: [],
+    busy: false,
+    passed: false,
+    ptype: "-",
+    reloadTimer: null,
+  },
   downloadSignature: "",
   downloadFilter: "pending",
   settingsSection: saved.settingsSection || "settingsAccount",
@@ -422,25 +441,245 @@ async function loadAccount() {
   } catch (_) { /* 状态获取失败不打断页面 */ }
 }
 
-async function refreshCaptcha() {
+function webglRenderer() {
   try {
-    const data = await api("/api/account/captcha");
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    if (!gl) return "none";
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    return ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
+  } catch (_) {
+    return "err";
+  }
+}
+
+function buildSliderDeviceInfo(ptype) {
+  const gl = webglRenderer().slice(0, 60).replace(/[^\x20-\x7e]/g, "");
+  const payload = {
+    gl,
+    sw: window.screen?.width || 1920,
+    sh: window.screen?.height || 1080,
+    tz: new Date().getTimezoneOffset(),
+    wd: navigator.webdriver ? 1 : 0,
+    pt: ptype || "-",
+  };
+  return btoa(JSON.stringify(payload)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function sliderScale() {
+  const stage = $("#sliderStage");
+  const width = stage?.clientWidth || state.slider.w || 320;
+  return width / (state.slider.w || 320);
+}
+
+function sliderBarWidth() {
+  const bar = $("#sliderBar");
+  return Math.max(1, (bar?.clientWidth || state.slider.w || 320) - 52);
+}
+
+function setSliderMessage(text, kind = "") {
+  const node = $("#sliderMsg");
+  if (!node) return;
+  node.textContent = text || "";
+  node.className = `slider-msg${kind ? ` is-${kind}` : ""}`;
+}
+
+function setSliderX(x) {
+  const sl = state.slider;
+  sl.cur = Math.max(0, Math.min(sl.maxX, x));
+  const k = sliderScale();
+  const bw = sliderBarWidth();
+  const piece = $("#sliderPiece");
+  const knob = $("#sliderKnob");
+  if (piece) {
+    piece.style.width = `${sl.p * k}px`;
+    piece.style.top = `${sl.y * k}px`;
+    piece.style.left = `${sl.cur * k}px`;
+  }
+  if (knob) {
+    knob.style.left = `${sl.maxX > 0 ? (sl.cur * bw / sl.maxX) : 0}px`;
+  }
+}
+
+function resetSliderKnobUi() {
+  const knob = $("#sliderKnob");
+  const tip = $("#sliderTip");
+  if (knob) {
+    knob.classList.remove("is-passed", "is-dragging");
+    knob.textContent = "→";
+  }
+  if (tip) tip.classList.remove("hidden");
+}
+
+async function refreshCaptcha({ reuse = false } = {}) {
+  const sl = state.slider;
+  clearTimeout(sl.reloadTimer);
+  const requestId = ++state.captchaRequest;
+  sl.busy = true;
+  sl.drag = false;
+  sl.passed = false;
+  resetSliderKnobUi();
+  setSliderMessage("正在加载验证…");
+  try {
+    const query = reuse && state.captchaSid ? `?sid=${encodeURIComponent(state.captchaSid)}` : "";
+    const data = await api(`/api/account/captcha${query}`);
+    if (requestId !== state.captchaRequest) return;
     state.captchaSid = data.sid;
-    $("#captchaImage").src = data.image;
-  } catch (error) { toast(error.message, true); }
+    state.captchaMode = data.mode || (data.image ? "image" : "slider");
+    const isSlider = state.captchaMode === "slider";
+    $("#sliderCaptchaWrap").classList.toggle("hidden", !isSlider);
+    $("#imageCaptchaRow").classList.toggle("hidden", isSlider);
+    if (isSlider) {
+      sl.w = Number(data.w) || 320;
+      sl.h = Number(data.h) || 160;
+      sl.p = Number(data.p) || 60;
+      sl.y = Number(data.y) || 0;
+      sl.maxX = Math.max(1, sl.w - sl.p);
+      const stage = $("#sliderStage");
+      if (stage) stage.style.paddingBottom = `${(sl.h / sl.w) * 100}%`;
+      $("#sliderBg").src = data.bg || "";
+      $("#sliderPiece").src = data.piece || "";
+      setSliderMessage("");
+      setSliderX(0);
+    } else {
+      $("#captchaImage").src = data.image || "";
+      setSliderMessage("");
+    }
+  } catch (error) {
+    if (requestId !== state.captchaRequest) return;
+    state.captchaSid = null;
+    setSliderMessage("加载验证失败，请点击「换一张」重试", "error");
+    toast(error.message, true);
+  } finally {
+    if (requestId === state.captchaRequest) sl.busy = false;
+  }
+}
+
+function pointerPoint(event) {
+  const touch = event.touches?.[0] || event.changedTouches?.[0] || event;
+  return {x: touch.clientX, y: touch.clientY};
+}
+
+function bindSliderControls() {
+  const sl = state.slider;
+  const knob = $("#sliderKnob");
+  if (!knob) return;
+
+  const onDown = (event) => {
+    if (sl.busy || sl.passed || !state.captchaSid || state.captchaMode !== "slider") return;
+    sl.ptype = event.type.startsWith("touch") ? "touch" : "mouse";
+    const pt = pointerPoint(event);
+    sl.drag = true;
+    sl.sx = pt.x - sl.cur * sliderBarWidth() / sl.maxX;
+    sl.sy = pt.y;
+    sl.t0 = Date.now();
+    sl.track = [[0, 0, 0]];
+    knob.classList.add("is-dragging");
+    $("#sliderTip")?.classList.add("hidden");
+    setSliderMessage("");
+    event.preventDefault();
+  };
+
+  const onMove = (event) => {
+    if (!sl.drag) return;
+    const pt = pointerPoint(event);
+    const bw = sliderBarWidth();
+    const kx = Math.max(0, Math.min(bw, pt.x - sl.sx));
+    setSliderX(kx * sl.maxX / bw);
+    sl.track.push([Date.now() - sl.t0, Math.round(sl.cur * 10) / 10, Math.round(pt.y - sl.sy)]);
+    event.preventDefault();
+  };
+
+  const onUp = async () => {
+    if (!sl.drag) return;
+    sl.drag = false;
+    knob.classList.remove("is-dragging");
+    if (sl.cur <= 1 && sl.track.length <= 2) {
+      setSliderX(0);
+      $("#sliderTip")?.classList.remove("hidden");
+      return;
+    }
+    const sidAtSubmit = state.captchaSid;
+    let reloading = false;
+    sl.busy = true;
+    setSliderMessage("正在校验…");
+    try {
+      const result = await api("/api/account/captcha/check", {
+        method: "POST",
+        body: JSON.stringify({
+          sid: sidAtSubmit,
+          x: sl.cur,
+          track: sl.track,
+          dv: buildSliderDeviceInfo(sl.ptype),
+        }),
+      });
+      if (sidAtSubmit !== state.captchaSid) return;
+      if (result.ok) {
+        sl.passed = true;
+        knob.classList.add("is-passed");
+        knob.textContent = "✓";
+        setSliderMessage(result.message || "验证通过", "ok");
+      } else {
+        setSliderMessage(result.message || "验证失败，请重试", "error");
+        if (result.again) {
+          reloading = true;
+          sl.reloadTimer = setTimeout(() => refreshCaptcha({reuse: true}), 700);
+        } else {
+          setSliderX(0);
+          $("#sliderTip")?.classList.remove("hidden");
+        }
+      }
+    } catch (error) {
+      if (sidAtSubmit !== state.captchaSid) return;
+      setSliderMessage(error.message || "网络错误，请重试", "error");
+      setSliderX(0);
+      $("#sliderTip")?.classList.remove("hidden");
+      if (String(error.message || "").includes("过期")) {
+        reloading = true;
+        state.captchaSid = null;
+        sl.reloadTimer = setTimeout(() => refreshCaptcha(), 700);
+      }
+    } finally {
+      if (!reloading && sidAtSubmit === state.captchaSid) sl.busy = false;
+    }
+  };
+
+  knob.addEventListener("mousedown", onDown);
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+  knob.addEventListener("touchstart", onDown, {passive: false});
+  document.addEventListener("touchmove", onMove, {passive: false});
+  document.addEventListener("touchend", onUp);
+  $("#sliderReload")?.addEventListener("click", () => {
+    if (!sl.busy) refreshCaptcha({reuse: true});
+  });
+  $("#sliderBg")?.addEventListener("load", () => setSliderX(sl.cur));
+  window.addEventListener("resize", () => {
+    if (state.captchaMode === "slider") setSliderX(sl.cur);
+  });
 }
 
 function bindAccountControls() {
-  $("#captchaImage").addEventListener("click", refreshCaptcha);
+  bindSliderControls();
+  $("#captchaImage").addEventListener("click", () => refreshCaptcha({reuse: true}));
   $("#loginButton").addEventListener("click", async () => {
-    const payload = {
-      sid: state.captchaSid,
-      username: $("#accountUsername").value.trim(),
-      password: $("#accountPassword").value,
-      captcha: $("#accountCaptcha").value.trim(),
-    };
-    if (!payload.sid) { toast("请先等待验证码加载", true); return; }
-    if (!payload.username || !payload.password || !payload.captcha) { toast("请填写用户名、密码和验证码", true); return; }
+    const username = $("#accountUsername").value.trim();
+    const password = $("#accountPassword").value;
+    if (!username || !password) { toast("请填写用户名和密码", true); return; }
+    if (!state.captchaSid) { toast("请先等待验证码加载", true); return; }
+    if (state.captchaMode === "slider") {
+      if (state.slider.busy) { toast("正在校验滑块，请稍候", true); return; }
+      if (!state.slider.passed) {
+        setSliderMessage("请先完成滑块验证", "error");
+        toast("请先完成滑块验证", true);
+        return;
+      }
+    }
+    const captcha = $("#accountCaptcha").value.trim();
+    if (state.captchaMode === "image" && !captcha) { toast("请填写验证码", true); return; }
+    const payload = {sid: state.captchaSid, username, password, captcha};
+    const button = $("#loginButton");
+    button.disabled = true;
     try {
       const result = await api("/api/account/login", {method: "POST", body: JSON.stringify(payload)});
       toast(result.message, !result.ok);
@@ -448,11 +687,15 @@ function bindAccountControls() {
         $("#accountPassword").value = "";
         $("#accountCaptcha").value = "";
       }
+      state.captchaSid = null;
       loadAccount();
       refreshCaptcha();
     } catch (error) {
       toast(error.message, true);
+      state.captchaSid = null;
       refreshCaptcha();
+    } finally {
+      button.disabled = false;
     }
   });
   $("#verifyLoginButton").addEventListener("click", async () => {
@@ -468,6 +711,7 @@ function bindAccountControls() {
       await api("/api/account/cookies", {method: "DELETE"});
       state.captchaSid = null;
       loadAccount();
+      refreshCaptcha();
       toast("已退出登录");
     } catch (error) { toast(error.message, true); }
   });
@@ -524,6 +768,7 @@ function setView(view, {sync = true, replace = false} = {}) {
     ? `<span id="resultCount">${visibleVideos().length}</span> 个采集结果`
     : view === "downloads" ? `${state.downloads.length} 个下载任务` : "下载目录、性能和界面设置";
   if (sync) syncRoute(replace);
+  if (view === "settings" && state.captchaMode === "slider") requestAnimationFrame(() => setSliderX(state.slider.cur));
   if (window.lucide) lucide.createIcons();
 }
 
@@ -541,6 +786,9 @@ function applySettingsSection() {
   ["settingsAccount", "settingsStorage", "settingsRefresh"].forEach(id => {
     document.getElementById(id)?.classList.toggle("hidden", id !== state.settingsSection);
   });
+  if (state.settingsSection === "settingsAccount" && state.captchaMode === "slider") {
+    requestAnimationFrame(() => setSliderX(state.slider.cur));
+  }
 }
 
 function setJob(job) {
@@ -741,6 +989,7 @@ document.addEventListener("DOMContentLoaded", () => {
     restartDownloadPolling();
     if (state.activeView === "downloads") await loadDownloads();
     else if (state.activeView === "catalog") { await loadCatalog(); await loadDownloads(); }
+    else if (state.activeView === "settings") { await loadAccount(); if (!state.captchaSid) await refreshCaptcha(); }
   })();
 });
 
@@ -754,5 +1003,5 @@ window.addEventListener("popstate", () => {
   persistUiState();
   if (state.activeView === "catalog") loadCatalog();
   if (state.activeView === "downloads") loadDownloads();
-  if (state.activeView === "settings") loadSettings();
+  if (state.activeView === "settings") { loadSettings(); loadAccount(); if (!state.captchaSid) refreshCaptcha(); }
 });
