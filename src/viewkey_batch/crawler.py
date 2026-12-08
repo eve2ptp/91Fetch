@@ -51,6 +51,8 @@ class Crawler:
             log.info("抓取列表页 %s", url)
             response = self.client.get(url)
             response.raise_for_status()
+            if "email_verify.php" in str(response.url).lower():
+                raise RuntimeError("站点要求先完成邮箱验证，请前往「设置中心 → 账号登录」完成验证后重试")
             items = parse_listing(response.text, str(response.url), self.config)
             new_items = [item for item in items if item.identity not in seen]
             if not new_items:
@@ -73,6 +75,8 @@ class Crawler:
                     # 该视频没有高清版页面，回退普通页
                     log.info("高清页不存在，回退普通页 %s", item.page_url)
                 else:
+                    if "email_verify.php" in str(response.url).lower():
+                        raise RuntimeError("站点要求先完成邮箱验证，请前往「设置中心 → 账号登录」完成验证后重试")
                     resolved = parse_video_page(response.text, str(response.url), item, self.config)
                     if resolved.stream_url:
                         return resolved
@@ -80,6 +84,8 @@ class Crawler:
                     log.info("高清页未返回视频地址（高清画质需要 VIP 登录），回退普通页 %s", item.page_url)
         response = self.client.get(item.page_url)
         response.raise_for_status()
+        if "email_verify.php" in str(response.url).lower():
+            raise RuntimeError("站点要求先完成邮箱验证，请前往「设置中心 → 账号登录」完成验证后重试")
         return parse_video_page(response.text, str(response.url), item, self.config)
 
 

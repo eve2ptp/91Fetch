@@ -78,3 +78,20 @@ def test_resolve_prefer_hd_falls_back_to_normal_page():
         )
     assert item.title == "普通标题"
     assert normal_route.call_count == 1
+
+
+@respx.mock
+def test_resolve_raises_when_redirected_to_email_verify():
+    import pytest
+
+    respx.get("https://example.test/view_video_hd.php?viewkey=abc").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text='<form action="email_verify.php"><input name="email"></form>')
+    )
+    with RateLimitedClient(fast_config(), {}) as client:
+        with pytest.raises(RuntimeError, match="邮箱验证"):
+            Crawler(client, fast_config()).resolve(
+                VideoItem("https://example.test/view_video.php?viewkey=abc", "abc"), prefer_hd=True
+            )

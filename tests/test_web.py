@@ -19,10 +19,13 @@ def test_web_index_loads():
     assert "91Fetch" in response.text
     assert "下载所选" in response.text
     assert "no-store" in response.headers["cache-control"]
-    assert "app.js?v=27" in response.text
+    assert "app.js?v=28" in response.text
     assert "searchResolveButton" in response.text
     assert "sliderCaptchaWrap" in response.text
     assert "sliderKnob" in response.text
+    assert "emailVerifyBox" in response.text
+    assert "accountVerifyEmail" in response.text
+    assert "verifyEmailButton" in response.text
     assert "账号安全" not in response.text
     assert "定时下载" not in response.text
 
@@ -608,3 +611,298 @@ def test_resolve_video_endpoint_fetches_and_stores_direct_item(tmp_path, monkeyp
 
     missing = client.get("/api/videos/resolve", params={"q": "notfound12345"})
     assert missing.status_code == 404
+
+
+EMAIL_VERIFY_HTML = """
+<html><body>
+  <a href="logout.php">退出</a>
+  <div id="login-form">
+    <div id="login">
+      <h5 class="login_register_header">为了防止账号被盗，请输入你在本站所使用的邮箱</h5>
+      <div id="login-content">
+        <div class="contentbox">
+          <form id="loginForm" method="post" action="email_verify.php">
+            <p>
+              <label for="username">邮箱:</label><br>
+              <input type="text" name="email" size="22" tabindex="1"  value=eve2***** class="logintext"/><br /><br />
+              <input type="hidden" value="Submit" name="recover" />
+              <input type="submit" class="btn btn-primary" value="提交"  name="submit">
+            </p>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</body></html>
+"""
+
+
+@respx.mock
+def test_verify_login_extracts_email_verify_form_hint(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n91porn.com\tFALSE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+
+    res = client.post("/api/account/verify")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["logged_in"] is True
+    assert payload["needs_email_verify"] is True
+    assert payload["email_hint"] == "eve2*****"
+    assert payload["email_prompt"] == "为了防止账号被盗，请输入你在本站所使用的邮箱"
+    assert "邮箱验证" in payload["message"]
+
+
+@respx.mock
+def test_login_detects_email_verify_redirect_and_saves_cookies(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
+    monkeypatch.setattr(web, "_login_sessions", {})
+
+    respx.get("https://example.test/login.php").mock(
+        return_value=httpx.Response(
+            200, text=SLIDER_LOGIN_HTML, headers={"Set-Cookie": "CLIPSHARE=sess1; path=/"}
+        )
+    )
+    respx.get(url__regex=r"^https://example\.test/slider_captcha\.php\?a=new&_=\d+$").mock(
+        return_value=httpx.Response(
+            200, json={"ok": 1, "w": 320, "h": 160, "p": 60, "y": 10, "bg": "data:bg", "piece": "data:pc"}
+        )
+    )
+    respx.post("https://example.test/slider_captcha.php?a=check").mock(
+        return_value=httpx.Response(200, json={"ok": 1, "msg": "验证通过"})
+    )
+    respx.post("https://example.test/login.php").mock(
+        return_value=httpx.Response(
+            302,
+            headers={"Location": "https://example.test/email_verify.php", "Set-Cookie": "UID=99; path=/"},
+        )
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+
+    sid = client.get("/api/account/captcha").json()["sid"]
+    assert client.post("/api/account/captcha/check", json={"sid": sid, "x": 80, "track": [], "dv": ""}).json()["ok"]
+    res = client.post("/api/account/login", json={"sid": sid, "username": "alice", "password": "secret"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["needs_email_verify"] is True
+    assert payload["email_hint"] == "eve2*****"
+    assert "邮箱验证" in payload["message"]
+    assert web.app_cookies()["UID"] == "99"
+
+
+@respx.mock
+def test_account_email_verify_submits_form_and_saves_updated_cookies(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".example.test\tTRUE\t/\tFALSE\t2147483647\tCLIPSHARE\told_sess\n"
+        ".example.test\tTRUE\t/\tFALSE\t2147483647\tUID\t42\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+    verify_post = respx.post("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(
+            302,
+            headers={
+                "Location": "https://example.test/index.php",
+                "Set-Cookie": "CLIPSHARE=verified_sess; path=/",
+            },
+        )
+    )
+    respx.get("https://example.test/index.php").mock(
+        return_value=httpx.Response(200, text='<a href="logout.php">退出</a> 欢迎回来')
+    )
+
+    res = client.post("/api/account/email-verify", json={"email": "eve2ptp@example.com"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["logged_in"] is True
+    assert payload["needs_email_verify"] is False
+
+    assert verify_post.call_count == 1
+    body = verify_post.calls[0].request.content.decode("utf-8")
+    assert "email=eve2ptp%40example.com" in body
+    assert "recover=Submit" in body
+    assert "submit=%E6%8F%90%E4%BA%A4" in body
+    assert verify_post.calls[0].request.headers.get("referer") == "https://example.test/email_verify.php"
+    assert verify_post.calls[0].request.headers.get("origin") == "https://example.test"
+
+    # 验证落盘的 Netscape Cookie 已去重且每一条都有合法域名（可供 yt-dlp 使用）
+    saved_lines = [
+        line for line in cookies_file.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert len(saved_lines) == 2
+    assert all(line.split("\t")[0] != "" for line in saved_lines)
+    saved_cookies = web.app_cookies()
+    assert saved_cookies == {"CLIPSHARE": "verified_sess", "UID": "42"}
+
+
+@respx.mock
+def test_account_email_verify_handles_200_success_then_confirm_index(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n.example.test\tTRUE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    index_route = respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        side_effect=[
+            httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"}),
+            httpx.Response(200, text='<a href="logout.php">退出</a> 首页'),
+        ]
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+    respx.post("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text='<div class="msgbox">验证成功，正在跳转</div>')
+    )
+
+    res = client.post("/api/account/email-verify", json={"email": "eve2ptp@example.com"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["needs_email_verify"] is False
+    assert index_route.call_count == 2
+
+
+@respx.mock
+def test_account_email_verify_reports_wrong_email_and_rejects_masked_input(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    original_cookies = "# Netscape HTTP Cookie File\n.example.test\tTRUE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess1\n"
+    cookies_file.write_text(original_cookies, encoding="utf-8")
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    # 含星号的提示值直接拦截，不发外部请求
+    masked = client.post("/api/account/email-verify", json={"email": "eve2*****"})
+    assert masked.status_code == 200
+    assert masked.json()["ok"] is False
+    assert "星号" in masked.json()["message"]
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+    wrong_html = EMAIL_VERIFY_HTML.replace(
+        "<body>", '<body><div class="errorbox">邮箱地址不正确</div>'
+    )
+    respx.post("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=wrong_html)
+    )
+
+    res = client.post("/api/account/email-verify", json={"email": "wrong@example.com"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is False
+    assert payload["needs_email_verify"] is True
+    assert payload["email_hint"] == "eve2*****"
+    assert "邮箱地址不正确" in payload["message"]
+    assert cookies_file.read_text(encoding="utf-8") == original_cookies
+
+
+@respx.mock
+def test_account_email_verify_recovers_after_redirect_cookie_rotation(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n.example.test\tTRUE\t/\tFALSE\t2147483647\tCLIPSHARE\told_sess\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        side_effect=[
+            httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"}),
+            httpx.Response(200, text='<a href="logout.php">退出</a> 已恢复'),
+        ]
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+    respx.post("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(
+            302,
+            headers={
+                "Location": "https://example.test/index.php",
+                "Set-Cookie": "CLIPSHARE=new_sess; path=/",
+            },
+        )
+    )
+    # 模拟重定向时服务端读到旧 Cookie 又弹回 email_verify.php，随后去重重查成功
+    respx.get("https://example.test/index.php").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+
+    res = client.post("/api/account/email-verify", json={"email": "eve2ptp@example.com"})
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["needs_email_verify"] is False
+    assert web.app_cookies() == {"CLIPSHARE": "new_sess"}
+
+
+@respx.mock
+def test_browse_reports_email_verify_required(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
+    (tmp_path / "cookies.txt").write_text(
+        "# Netscape HTTP Cookie File\n.example.test\tTRUE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess\n",
+        encoding="utf-8",
+    )
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+    respx.get(url__regex=r"^https://example\.test/v\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text=EMAIL_VERIFY_HTML)
+    )
+
+    res = client.get("/api/browse", params={"category": "latest", "page": 1})
+    assert res.status_code == 403
+    assert "邮箱验证" in res.json()["detail"]

@@ -145,6 +145,10 @@ class LoginRequest(BaseModel):
     captcha: str = ""
 
 
+class EmailVerifyRequest(BaseModel):
+    email: str
+
+
 @dataclass
 class _LoginSession:
     created_at: float
@@ -187,6 +191,128 @@ def _close_login_sessions(entries: list[_LoginSession]) -> None:
 def _origin_of(url: str) -> str:
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+def _cookie_domain_for_url(url: str) -> str:
+    host = urlparse(url).netloc.split(":")[0]
+    if not host:
+        return ""
+    return host if host.startswith(".") else f".{host}"
+
+
+@dataclass
+class _EmailVerifyChallenge:
+    action: str
+    page_url: str
+    email_hint: str = ""
+    prompt: str = ""
+    fields: dict[str, str] = field(default_factory=dict)
+
+
+def _parse_email_verify_page(
+    html: str, page_url: str, *, allow_url_fallback: bool = True
+) -> _EmailVerifyChallenge | None:
+    """检测页面是否为站点邮箱安全验证页（email_verify.php），并提取表单字段与提示。"""
+    soup = BeautifulSoup(html, "html.parser")
+    is_verify_url = "email_verify.php" in page_url.lower()
+    form = None
+    for candidate in soup.find_all("form"):
+        action_attr = str(candidate.get("action") or "")
+        if "email_verify.php" in action_attr.lower():
+            form = candidate
+            break
+    if form is None and is_verify_url:
+        for candidate in soup.find_all("form"):
+            if candidate.find("input", attrs={"name": "email"}) is not None:
+                form = candidate
+                break
+
+    if form is not None:
+        action = urljoin(page_url, str(form.get("action") or "email_verify.php"))
+        email_input = form.find("input", attrs={"name": "email"}) or form.find("input", attrs={"type": "email"})
+        email_hint = ""
+        if email_input is not None:
+            email_hint = str(email_input.get("value") or email_input.get("placeholder") or "").strip()
+        heading = (
+            soup.select_one("#login .login_register_header")
+            or soup.select_one("#login-form .login_register_header")
+            or soup.select_one(".login_register_header")
+        )
+        prompt = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+        fields: dict[str, str] = {}
+        for inp in form.find_all("input"):
+            name = str(inp.get("name") or "").strip()
+            if not name or name == "email":
+                continue
+            inp_type = str(inp.get("type") or "text").lower()
+            if inp_type in {"hidden", "submit"}:
+                fields[name] = str(inp.get("value") or "")
+        for btn in form.find_all("button"):
+            btn_type = str(btn.get("type") or "submit").lower()
+            name = str(btn.get("name") or "").strip()
+            if btn_type == "submit" and name and name not in fields:
+                fields[name] = str(btn.get("value") or "")
+        return _EmailVerifyChallenge(
+            action=action,
+            page_url=page_url,
+            email_hint=email_hint,
+            prompt=prompt,
+            fields=fields,
+        )
+
+    if allow_url_fallback and is_verify_url:
+        heading = soup.select_one(".login_register_header")
+        prompt = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+        return _EmailVerifyChallenge(
+            action=urljoin(page_url, "email_verify.php"),
+            page_url=page_url,
+            email_hint="",
+            prompt=prompt,
+            fields={"recover": "Submit", "submit": "提交"},
+        )
+    return None
+
+
+def _extract_email_verify_error(html: str) -> str:
+    """提取邮箱验证页错误提示框内容。"""
+    soup = BeautifulSoup(html, "html.parser")
+    error_texts: list[str] = []
+    for node in soup.select(".errorbox, .alert-danger, .alert-error, .error-msg, .errormsg, font[color='red']"):
+        text = " ".join(node.get_text(" ", strip=True).split())
+        if text and text not in error_texts:
+            error_texts.append(text)
+    if error_texts:
+        detail = "；".join(error_texts)
+        if len(detail) > 120:
+            detail = detail[:120] + "…"
+        return f"邮箱验证失败：{detail}"
+    return "邮箱验证失败，请确认输入的是在本站注册时使用的完整邮箱"
+
+
+def _extract_page_notice(html: str) -> str:
+    """提取站点提示框内容，用于展示站点返回的附加说明。"""
+    soup = BeautifulSoup(html, "html.parser")
+    texts: list[str] = []
+    for node in soup.select(".msgbox, .alert-info, .alert-success, .alert-warning"):
+        text = " ".join(node.get_text(" ", strip=True).split())
+        if text and text not in texts:
+            texts.append(text)
+    if not texts:
+        return ""
+    detail = "；".join(texts)
+    return detail[:120] + "…" if len(detail) > 120 else detail
+
+
+def _dedupe_client_cookies(session: object) -> bool:
+    """当服务端通过 Set-Cookie 更新了同名 Cookie 时，移除初始无域名副本，避免请求头重复发送旧值。"""
+    jar = getattr(session, "_client", session).cookies.jar
+    explicit_names = {cookie.name for cookie in jar if cookie.domain}
+    removed = False
+    for cookie in list(jar):
+        if not cookie.domain and cookie.name in explicit_names:
+            jar.clear(cookie.domain, cookie.path, cookie.name)
+            removed = True
+    return removed
 
 
 def _parse_login_page(html: str, page_url: str) -> tuple[Literal["slider", "image"], str]:
@@ -564,6 +690,8 @@ def download_worker(job: Job, request: DownloadRequest) -> None:
             for (listing_url, page), grouped_items in listing_groups.items():
                 response = client.get(fresh_listing_url(listing_page_url(listing_url, config.page_param, page, config.first_page)))
                 response.raise_for_status()
+                if _parse_email_verify_page(response.text, str(response.url)) is not None:
+                    raise RuntimeError("站点要求先完成邮箱验证，请前往「设置中心 → 账号登录」完成验证后重试")
                 fresh_items = parse_listing(response.text, str(response.url), config)
                 wanted = {item.identity for item in grouped_items}
                 refreshed.update({item.identity: item for item in fresh_items if item.identity in wanted})
@@ -700,6 +828,8 @@ def browse(category: str = "latest", page: int = 1) -> dict:
     with build_client(config, app_cookies()) as client:
         response = client.get(page_url)
         response.raise_for_status()
+    if _parse_email_verify_page(response.text, str(response.url)) is not None:
+        raise HTTPException(403, "站点要求先完成邮箱验证，请前往「设置中心 → 账号登录」检测状态并验证邮箱")
     items = parse_listing(response.text, str(response.url), config)
     for item in items:
         item.listing_page = page
@@ -948,14 +1078,15 @@ def update_settings(request: AppSettings) -> dict:
     return settings_payload()
 
 
-def save_session_cookies(session: httpx.Client) -> int:
+def save_session_cookies(session: httpx.Client, default_domain: str = "") -> int:
     """把登录会话的 Cookie 以 Netscape 格式落盘，供采集/下载使用。"""
     # session 可能是包着 httpx.Client 的 RateLimitedClient
+    _dedupe_client_cookies(session)
     jar = getattr(session, "_client", session).cookies.jar
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     lines = ["# Netscape HTTP Cookie File"]
     for cookie in jar:
-        domain = cookie.domain or ""
+        domain = cookie.domain or default_domain
         lines.append("\t".join([
             domain,
             "TRUE" if domain.startswith(".") else "FALSE",
@@ -1165,8 +1296,22 @@ def account_login(request: LoginRequest) -> dict:
             return {"ok": False, "message": f"登录失败：站点返回 HTTP {response.status_code}，请稍后重试或改用导入 Cookie"}
 
         # Cookie 必须在 close() 之前保存
+        default_domain = _cookie_domain_for_url(entry.login_url)
+        email_verify = _parse_email_verify_page(html, str(response.url))
+        if email_verify is not None:
+            count = save_session_cookies(entry.client, default_domain=default_domain)
+            entry.close()
+            return {
+                "ok": True,
+                "needs_email_verify": True,
+                "email_hint": email_verify.email_hint,
+                "email_prompt": email_verify.prompt,
+                "message": "账号密码已通过，站点提示需先完成邮箱验证",
+                "cookie_count": count,
+            }
+
         if _is_logged_in_html(html):
-            count = save_session_cookies(entry.client)
+            count = save_session_cookies(entry.client, default_domain=default_domain)
             entry.close()
             return {"ok": True, "message": "登录成功", "cookie_count": count}
 
@@ -1212,14 +1357,202 @@ def verify_login() -> dict:
         response = client.get(verify_url)
         response.raise_for_status()
     html = response.text
+    email_verify = _parse_email_verify_page(html, str(response.url))
+    if email_verify is not None:
+        return {
+            "logged_in": True,
+            "has_cookies": True,
+            "cookie_count": len(cookies),
+            "needs_email_verify": True,
+            "email_hint": email_verify.email_hint,
+            "email_prompt": email_verify.prompt,
+            "message": "已登录（站点提示需先完成邮箱验证）",
+        }
     logged_in = _is_logged_in_html(html)
-    if logged_in and "email_verify.php" in str(response.url).lower():
-        message = "已登录（站点提示需先完成邮箱验证）"
-    elif logged_in:
-        message = "已登录"
-    else:
-        message = "Cookie 无效或已过期，请重新登录"
+    message = "已登录" if logged_in else "Cookie 无效或已过期，请重新登录"
     return {"logged_in": logged_in, "has_cookies": True, "cookie_count": len(cookies), "message": message}
+
+
+@app.post("/api/account/email-verify")
+def account_email_verify(request: EmailVerifyRequest) -> dict:
+    """使用当前登录会话向站点 email_verify.php 提交完整邮箱以完成安全验证。"""
+    email = request.email.strip()
+    if not email:
+        raise HTTPException(400, "请输入你在本站使用的完整邮箱")
+    if "*" in email or "@" not in email:
+        return {
+            "ok": False,
+            "logged_in": True,
+            "needs_email_verify": True,
+            "message": "请输入完整的邮箱地址（不要包含星号）",
+        }
+
+    config = SiteConfig.load(CONFIG_PATH)
+    cookies = app_cookies()
+    if not cookies:
+        return {
+            "ok": False,
+            "logged_in": False,
+            "needs_email_verify": False,
+            "cookie_count": 0,
+            "message": "尚未登录，请先登录后再验证邮箱",
+        }
+
+    default_domain = _cookie_domain_for_url(config.base_url)
+    verify_url = fresh_listing_url(urljoin(config.base_url, "/index.php"))
+    with build_client(config, cookies, warmup=False) as client:
+        try:
+            page_resp = client.get(verify_url)
+            page_resp.raise_for_status()
+        except (httpx.HTTPError, RuntimeError):
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "message": "获取邮箱验证页失败，请稍后重试",
+            }
+
+        _dedupe_client_cookies(client)
+        challenge = _parse_email_verify_page(page_resp.text, str(page_resp.url))
+        if challenge is None:
+            if _is_logged_in_html(page_resp.text):
+                count = save_session_cookies(client, default_domain=default_domain)
+                return {
+                    "ok": True,
+                    "logged_in": True,
+                    "needs_email_verify": False,
+                    "cookie_count": count,
+                    "message": "当前账号已完成验证，无需重复验证邮箱",
+                }
+            return {
+                "ok": False,
+                "logged_in": False,
+                "needs_email_verify": False,
+                "cookie_count": len(cookies),
+                "message": "登录状态已过期，请重新登录",
+            }
+
+        form_data = dict(challenge.fields)
+        form_data["email"] = email
+        form_data.setdefault("recover", "Submit")
+        form_data.setdefault("submit", "提交")
+        headers = {"Referer": challenge.page_url}
+        origin = _origin_of(challenge.page_url)
+        if origin:
+            headers["Origin"] = origin
+
+        try:
+            post_resp = client.post(challenge.action, data=form_data, headers=headers)
+        except (httpx.HTTPError, RuntimeError):
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "email_hint": challenge.email_hint,
+                "email_prompt": challenge.prompt,
+                "message": "提交邮箱验证失败，请稍后重试",
+            }
+
+        if post_resp.status_code >= 400:
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "email_hint": challenge.email_hint,
+                "email_prompt": challenge.prompt,
+                "message": f"邮箱验证失败：站点返回 HTTP {post_resp.status_code}，请稍后重试",
+            }
+
+        deduped = _dedupe_client_cookies(client)
+        post_html = post_resp.text
+        post_url = str(post_resp.url)
+        still_challenge = _parse_email_verify_page(post_html, post_url, allow_url_fallback=False)
+
+        # 若 POST 返回重定向并更新了同名 Cookie，首次跟随可能带着旧副本，去重后再确认一次
+        if still_challenge is not None and deduped and post_resp.history:
+            try:
+                recheck = client.get(fresh_listing_url(urljoin(config.base_url, "/index.php")))
+                recheck.raise_for_status()
+            except (httpx.HTTPError, RuntimeError):
+                pass
+            else:
+                if (
+                    _parse_email_verify_page(recheck.text, str(recheck.url)) is None
+                    and _is_logged_in_html(recheck.text)
+                ):
+                    count = save_session_cookies(client, default_domain=default_domain)
+                    return {
+                        "ok": True,
+                        "logged_in": True,
+                        "needs_email_verify": False,
+                        "cookie_count": count,
+                        "message": "邮箱验证成功，已恢复正常登录状态",
+                    }
+
+        if still_challenge is not None:
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "email_hint": still_challenge.email_hint or challenge.email_hint,
+                "email_prompt": still_challenge.prompt or challenge.prompt,
+                "message": _extract_email_verify_error(post_html),
+            }
+
+        if "email_verify.php" not in post_url.lower() and _is_logged_in_html(post_html):
+            count = save_session_cookies(client, default_domain=default_domain)
+            return {
+                "ok": True,
+                "logged_in": True,
+                "needs_email_verify": False,
+                "cookie_count": count,
+                "message": "邮箱验证成功，已恢复正常登录状态",
+            }
+
+        # 仍在 email_verify.php 且表单已消失（如跳转提示页），请求 /index.php 最终确认
+        try:
+            confirm_resp = client.get(fresh_listing_url(urljoin(config.base_url, "/index.php")))
+            confirm_resp.raise_for_status()
+        except (httpx.HTTPError, RuntimeError):
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "email_hint": challenge.email_hint,
+                "email_prompt": challenge.prompt,
+                "message": "已提交邮箱，但确认登录状态失败，请点击「检测登录状态」查看结果",
+            }
+
+        confirm_challenge = _parse_email_verify_page(confirm_resp.text, str(confirm_resp.url))
+        if confirm_challenge is None and _is_logged_in_html(confirm_resp.text):
+            count = save_session_cookies(client, default_domain=default_domain)
+            return {
+                "ok": True,
+                "logged_in": True,
+                "needs_email_verify": False,
+                "cookie_count": count,
+                "message": "邮箱验证成功，已恢复正常登录状态",
+            }
+
+        if confirm_challenge is not None:
+            notice = _extract_page_notice(post_html)
+            message = notice or _extract_email_verify_error(post_html)
+            return {
+                "ok": False,
+                "logged_in": True,
+                "needs_email_verify": True,
+                "email_hint": confirm_challenge.email_hint or challenge.email_hint,
+                "email_prompt": confirm_challenge.prompt or challenge.prompt,
+                "message": message,
+            }
+
+        return {
+            "ok": False,
+            "logged_in": False,
+            "needs_email_verify": False,
+            "cookie_count": len(cookies),
+            "message": "邮箱验证未完成或登录已过期，请重新登录",
+        }
 
 
 def available_port(start: int = 8765) -> int:

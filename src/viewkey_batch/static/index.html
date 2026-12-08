@@ -7,9 +7,9 @@
   <script>
     document.documentElement.dataset.theme = localStorage.getItem("viewkey-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=27">
+  <link rel="stylesheet" href="/static/styles.css?v=28">
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="/static/app.js?v=27" defer></script>
+  <script src="/static/app.js?v=28" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -174,6 +174,21 @@
                 <button class="ghost-button danger" id="logoutButton" type="button">退出登录</button>
               </div>
               <div class="account-status"><span id="accountStatus">检查中…</span></div>
+              <div id="emailVerifyBox" class="email-verify-box hidden">
+                <div class="email-verify-header">
+                  <i data-lucide="mail-check"></i>
+                  <div>
+                    <strong>站点邮箱验证</strong>
+                    <p id="emailVerifyPrompt">为了防止账号被盗，请输入你在本站所使用的邮箱</p>
+                  </div>
+                </div>
+                <div id="emailVerifyHint" class="email-verify-hint hidden"></div>
+                <div class="email-verify-row">
+                  <input id="accountVerifyEmail" type="email" autocomplete="email" placeholder="请输入在本站注册的完整邮箱">
+                  <button class="primary-button email-verify-button" id="verifyEmailButton" type="button">提交验证</button>
+                </div>
+                <div id="emailVerifyMsg" class="email-verify-msg"></div>
+              </div>
               <details class="cookie-fallback">
                 <summary>无法直接登录？粘贴浏览器导出的 Cookie</summary>
                 <textarea id="settingCookies" class="cookie-input" rows="4" placeholder="粘贴 Cookie 请求头（如 ya0uid=...; yao_c=...）或 Netscape cookie 文件内容"></textarea>

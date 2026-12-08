@@ -488,12 +488,56 @@ function restartDownloadPolling() {
 
 // ---- 账号登录 ----
 
+function setEmailVerifyMsg(text, kind = "") {
+  const node = $("#emailVerifyMsg");
+  if (!node) return;
+  node.textContent = text || "";
+  node.className = `email-verify-msg${kind ? ` is-${kind}` : ""}`;
+}
+
+function updateEmailVerifyBox(data) {
+  const box = $("#emailVerifyBox");
+  if (!box) return;
+  const needed = Boolean(data?.needs_email_verify);
+  box.classList.toggle("hidden", !needed);
+  if (!needed) {
+    setEmailVerifyMsg("");
+    return;
+  }
+  const prompt = $("#emailVerifyPrompt");
+  if (prompt) {
+    prompt.textContent = data.email_prompt || "为了防止账号被盗，请输入你在本站所使用的邮箱";
+  }
+  const hint = (data.email_hint || "").trim();
+  const hintNode = $("#emailVerifyHint");
+  if (hintNode) {
+    hintNode.textContent = hint ? `站点邮箱提示：${hint}` : "";
+    hintNode.classList.toggle("hidden", !hint);
+  }
+  const input = $("#accountVerifyEmail");
+  if (input) {
+    input.placeholder = hint ? `请输入完整邮箱（提示：${hint}）` : "请输入在本站注册的完整邮箱";
+  }
+  if (window.lucide) lucide.createIcons();
+}
+
 function updateAccountStatus(data) {
   const node = $("#accountStatus");
   if (!node) return;
-  if (data.logged_in === true) node.textContent = `已登录（${data.cookie_count || 0} 条 Cookie）`;
-  else if (data.has_cookies) node.textContent = `已保存 ${data.cookie_count} 条 Cookie，未验证是否有效，可点击「检测登录状态」`;
-  else node.textContent = "未登录。VIP 高清视频需要登录后才能下载";
+  if (data.logged_in === true && data.needs_email_verify) {
+    node.textContent = `已登录（${data.cookie_count || 0} 条 Cookie），但站点要求先完成邮箱验证`;
+    node.className = "is-warning";
+  } else if (data.logged_in === true) {
+    node.textContent = `已登录（${data.cookie_count || 0} 条 Cookie）`;
+    node.className = "is-ok";
+  } else if (data.has_cookies) {
+    node.textContent = `已保存 ${data.cookie_count} 条 Cookie，未验证是否有效，可点击「检测登录状态」`;
+    node.className = "";
+  } else {
+    node.textContent = "未登录。VIP 高清视频需要登录后才能下载";
+    node.className = "";
+  }
+  updateEmailVerifyBox(data);
 }
 
 async function loadAccount() {
@@ -743,11 +787,19 @@ function bindAccountControls() {
     button.disabled = true;
     try {
       const result = await api("/api/account/login", {method: "POST", body: JSON.stringify(payload)});
-      toast(result.message, !result.ok);
+      toast(result.message, !result.ok || Boolean(result.needs_email_verify));
       if (result.ok) {
         $("#accountPassword").value = "";
         $("#accountCaptcha").value = "";
-        updateAccountStatus({logged_in: true, has_cookies: true, cookie_count: result.cookie_count});
+        updateAccountStatus({
+          logged_in: true,
+          has_cookies: true,
+          cookie_count: result.cookie_count,
+          needs_email_verify: Boolean(result.needs_email_verify),
+          email_hint: result.email_hint || "",
+          email_prompt: result.email_prompt || "",
+        });
+        if (result.needs_email_verify) $("#accountVerifyEmail")?.focus();
       } else {
         loadAccount();
       }
@@ -765,14 +817,78 @@ function bindAccountControls() {
     try {
       const data = await api("/api/account/verify", {method: "POST"});
       updateAccountStatus(data);
-      toast(data.message, data.logged_in !== true);
+      toast(data.message, data.logged_in !== true || Boolean(data.needs_email_verify));
+      if (data.needs_email_verify) $("#accountVerifyEmail")?.focus();
     } catch (error) { toast(error.message, true); }
+  });
+  const submitEmailVerify = async () => {
+    const input = $("#accountVerifyEmail");
+    const email = (input?.value || "").trim();
+    if (!email) {
+      setEmailVerifyMsg("请输入你在本站使用的完整邮箱", "error");
+      toast("请输入你在本站使用的完整邮箱", true);
+      input?.focus();
+      return;
+    }
+    if (email.includes("*") || !email.includes("@")) {
+      setEmailVerifyMsg("请输入完整邮箱地址，不要包含星号", "error");
+      toast("请输入完整邮箱地址，不要包含星号", true);
+      input?.focus();
+      return;
+    }
+    const button = $("#verifyEmailButton");
+    button.disabled = true;
+    setEmailVerifyMsg("正在提交邮箱验证…");
+    try {
+      const result = await api("/api/account/email-verify", {
+        method: "POST",
+        body: JSON.stringify({email}),
+      });
+      if (result.ok) {
+        if (input) input.value = "";
+        setEmailVerifyMsg("");
+        updateAccountStatus({
+          logged_in: true,
+          has_cookies: true,
+          cookie_count: result.cookie_count,
+          needs_email_verify: false,
+        });
+        toast(result.message || "邮箱验证成功");
+      } else {
+        setEmailVerifyMsg(result.message || "邮箱验证失败，请重试", "error");
+        toast(result.message || "邮箱验证失败，请重试", true);
+        if (result.needs_email_verify === false) {
+          updateAccountStatus({
+            logged_in: Boolean(result.logged_in),
+            has_cookies: result.logged_in === true,
+            cookie_count: result.cookie_count || 0,
+            needs_email_verify: false,
+          });
+          loadAccount();
+        } else if (result.email_hint || result.email_prompt) {
+          updateEmailVerifyBox(result);
+        }
+      }
+    } catch (error) {
+      setEmailVerifyMsg(error.message || "网络错误，请重试", "error");
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  $("#verifyEmailButton")?.addEventListener("click", submitEmailVerify);
+  $("#accountVerifyEmail")?.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitEmailVerify();
+    }
   });
   $("#logoutButton").addEventListener("click", async () => {
     if (!confirm("退出登录并清除已保存的 Cookie？")) return;
     try {
       await api("/api/account/cookies", {method: "DELETE"});
       state.captchaSid = null;
+      if ($("#accountVerifyEmail")) $("#accountVerifyEmail").value = "";
       loadAccount();
       refreshCaptcha();
       toast("已退出登录");
