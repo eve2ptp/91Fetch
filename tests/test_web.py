@@ -19,7 +19,8 @@ def test_web_index_loads():
     assert "91Fetch" in response.text
     assert "下载所选" in response.text
     assert "no-store" in response.headers["cache-control"]
-    assert "app.js?v=26" in response.text
+    assert "app.js?v=27" in response.text
+    assert "searchResolveButton" in response.text
     assert "sliderCaptchaWrap" in response.text
     assert "sliderKnob" in response.text
     assert "账号安全" not in response.text
@@ -533,3 +534,77 @@ def test_verify_login_reports_email_verify_hint(tmp_path, monkeypatch):
     payload = res.json()
     assert payload["logged_in"] is True
     assert "邮箱验证" in payload["message"]
+
+
+def test_parse_video_lookup_variants(tmp_path):
+    cfg = web.SiteConfig.load(_write_test_site_config(tmp_path))
+    assert web.parse_video_lookup("306aacbbddc4f460a6cc", cfg) == (
+        "306aacbbddc4f460a6cc",
+        "https://example.test/view_video.php?viewkey=306aacbbddc4f460a6cc",
+        False,
+    )
+    assert web.parse_video_lookup("viewkey=306aacbbddc4f460a6cc", cfg) == (
+        "306aacbbddc4f460a6cc",
+        "https://example.test/view_video.php?viewkey=306aacbbddc4f460a6cc",
+        False,
+    )
+    assert web.parse_video_lookup(
+        "https://mirror.other/view_video_hd.php?viewkey=306aacbbddc4f460a6cc&page=2", cfg
+    ) == (
+        "306aacbbddc4f460a6cc",
+        "https://example.test/view_video.php?viewkey=306aacbbddc4f460a6cc",
+        True,
+    )
+    assert web.parse_video_lookup("中文关键词 搜索", cfg) is None
+    assert web.parse_video_lookup("", cfg) is None
+
+
+@respx.mock
+def test_resolve_video_endpoint_fetches_and_stores_direct_item(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "CATALOG_PATH", tmp_path / "catalog.jsonl")
+    monkeypatch.setattr(web, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(web, "COOKIES_PATH", tmp_path / "cookies.txt")
+    monkeypatch.setattr(web, "get_video_dir", lambda: tmp_path / "videos")
+    isolated = web.Store()
+    monkeypatch.setattr(web, "store", isolated)
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    detail_html = """
+    <html><head><title>Direct Video - Chinese homemade video</title></head><body>
+      <h4 class="login_register_header">直达测试视频</h4>
+      <a href="/uvideos.php?UID=demo">DemoAuthor</a>
+      <div>时长: 05:10 热度: 888</div>
+      <video poster="https://cdn.test/thumb/100.jpg"></video>
+      <script>document.write(strencode2("%3Csource%20src%3D%27https%3A%2F%2Fcdn.test%2Fmp43%2F100.mp4%27%3E"));</script>
+    </body></html>
+    """
+    respx.get("https://example.test/view_video.php?viewkey=306aacbbddc4f460a6cc").mock(
+        return_value=httpx.Response(200, text=detail_html)
+    )
+    respx.get("https://example.test/view_video.php?viewkey=notfound12345").mock(
+        return_value=httpx.Response(200, text="<html><title>91porn</title><body>视频不存在</body></html>")
+    )
+
+    bad = client.get("/api/videos/resolve", params={"q": "普通中文搜索"})
+    assert bad.status_code == 400
+
+    res = client.get("/api/videos/resolve", params={"q": "viewkey=306aacbbddc4f460a6cc"})
+    assert res.status_code == 200
+    payload = res.json()
+    video = payload["video"]
+    assert video["viewkey"] == "306aacbbddc4f460a6cc"
+    assert video["title"] == "直达测试视频"
+    assert video["author"] == "DemoAuthor"
+    assert video["thumbnail_url"] == "https://cdn.test/thumb/100.jpg"
+    assert video["duration"] == "05:10"
+    assert video["views"] == "888"
+    assert video["stream_url"] == "https://cdn.test/mp43/100.mp4"
+    assert "direct" in video["sources"]
+    assert "306aacbbddc4f460a6cc" in isolated.videos
+
+    missing = client.get("/api/videos/resolve", params={"q": "notfound12345"})
+    assert missing.status_code == 404

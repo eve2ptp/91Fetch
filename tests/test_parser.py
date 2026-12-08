@@ -81,6 +81,36 @@ def test_video_page_prefers_encoded_per_video_source():
     assert item.stream_url == "https://cdn.test/real-123.mp4?token=abc"
 
 
+def test_video_page_extracts_detail_metadata_poster_duration_views():
+    html = """
+    <html>
+      <head>
+        <title>Fallback Title - Chinese homemade video</title>
+        <meta property="og:image" content="https://cdn.test/thumb/999.jpg">
+      </head>
+      <body>
+        <h4 class="login_register_header">Clean Detail Title</h4>
+        <a href="/uvideos.php?UID=alice">Alice</a>
+        <div>时长: 08:25 热度: 4,321</div>
+        <video poster="/thumb/poster_999.jpg"><source src="https://cdn.test/999.mp4"></video>
+      </body>
+    </html>
+    """
+    cfg = SiteConfig(
+        base_url="https://example.test",
+        category_urls={},
+        author_url="/uvideos.php?UID={author}",
+        title_selectors=("h1", "h2", "title"),
+    )
+    item = parse_video_page(html, "https://example.test/view_video.php?viewkey=abc", VideoItem("u", "abc"), cfg)
+    assert item.title == "Clean Detail Title"
+    assert item.author == "Alice"
+    assert item.thumbnail_url == "https://example.test/thumb/poster_999.jpg"
+    assert item.duration == "08:25"
+    assert item.views == "4,321"
+    assert item.stream_url == "https://cdn.test/999.mp4"
+
+
 def test_page_parameter_preserves_existing_query():
     assert with_page("https://x.test/v.php?category=hot", "page", 3) == "https://x.test/v.php?category=hot&page=3"
 

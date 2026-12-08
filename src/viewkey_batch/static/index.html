@@ -7,9 +7,9 @@
   <script>
     document.documentElement.dataset.theme = localStorage.getItem("viewkey-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=26">
+  <link rel="stylesheet" href="/static/styles.css?v=27">
   <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
-  <script src="/static/app.js?v=26" defer></script>
+  <script src="/static/app.js?v=27" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -82,10 +82,11 @@
           <p id="viewSubtitle"><span id="resultCount">0</span> 个采集结果</p>
         </div>
         <div class="header-actions">
-          <div class="search-box" id="searchBox">
+          <form class="search-box" id="searchBox">
             <i data-lucide="search"></i>
-            <input id="searchInput" placeholder="搜索标题、作者或 viewkey">
-          </div>
+            <input id="searchInput" placeholder="搜索标题/作者，或粘贴 viewkey / 视频链接">
+            <button type="submit" class="search-action" id="searchResolveButton" title="联网解析 viewkey 或视频链接">解析</button>
+          </form>
           <button class="icon-button" id="refreshButton" title="刷新目录"><i data-lucide="refresh-cw"></i></button>
         </div>
       </div>

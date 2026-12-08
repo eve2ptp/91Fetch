@@ -46,12 +46,27 @@ def ensure_runtime() -> None:
         shutil.copyfile(ROOT / "site.example.json", site_config)
 
 
+def minimize_console() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    except Exception:
+        pass
+
+
 def main() -> int:
     try:
         ensure_runtime()
         if os.getenv("VIEWKEY_LAUNCHER_CHECK") == "1":
             print(f"91Fetch path check passed: {ROOT}")
             return 0
+        if os.getenv("VIEWKEY_AUTO_MINIMIZE") == "1":
+            minimize_console()
         print("Starting 91Fetch. The web interface will open automatically...")
         return subprocess.call([str(PYTHON), "-m", "viewkey_batch.web"], cwd=ROOT, env=os.environ.copy())
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:

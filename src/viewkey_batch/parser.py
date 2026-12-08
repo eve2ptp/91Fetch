@@ -15,6 +15,12 @@ STREAM_PATTERNS = (
     re.compile(r'''https?:\\?/\\?/[^"'\s<>]+?\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?''', re.I),
 )
 ENCODED_SOURCE_PATTERN = re.compile(r'''strencode2\(\s*["']([^"']+)["']''', re.I)
+POSTER_PATTERN = re.compile(
+    r'''poster\s*[:=]\s*["']([^"']+?\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+    re.I,
+)
+DETAIL_DURATION_PATTERN = re.compile(r"(?:时长|Runtime|Duration)\s*[:：]\s*(\d{1,2}:\d{2}(?::\d{2})?)", re.I)
+DETAIL_VIEWS_PATTERN = re.compile(r"(?:热度|查看|播放|Views)\s*[:：]\s*([\d,.]+)", re.I)
 
 
 def viewkey_from_url(url: str) -> str:
@@ -88,15 +94,52 @@ def _clean_stream_url(value: str, page_url: str) -> str:
 def parse_video_page(html: str, page_url: str, item: VideoItem, config: SiteConfig) -> VideoItem:
     soup = BeautifulSoup(html, "html.parser")
     for selector in config.title_selectors:
+        if selector == "title":
+            header = soup.select_one("h4.login_register_header")
+            if header and header.get_text(strip=True):
+                item.title = header.get_text(" ", strip=True)
+                break
         node = soup.select_one(selector)
         if node and node.get_text(strip=True):
-            item.title = node.get_text(" ", strip=True)
+            title = node.get_text(" ", strip=True)
+            if selector == "title":
+                title = re.sub(r"\s*[-|–]\s*Chinese homemade video.*$", "", title, flags=re.I).strip() or title
+            item.title = title
             break
+    if not item.title:
+        og_title = soup.select_one('meta[property="og:title"]')
+        if og_title and og_title.get("content"):
+            item.title = og_title.get("content", "").strip()
     for selector in config.author_selectors:
         node = soup.select_one(selector)
         if node and node.get_text(strip=True):
             item.author = node.get_text(" ", strip=True)
             break
+    if not item.thumbnail_url:
+        poster = ""
+        video_node = soup.select_one("video[poster]")
+        if video_node and video_node.get("poster"):
+            poster = str(video_node.get("poster"))
+        if not poster:
+            og_image = soup.select_one('meta[property="og:image"]')
+            if og_image and og_image.get("content"):
+                poster = str(og_image.get("content"))
+        if not poster:
+            poster_match = POSTER_PATTERN.search(html)
+            if poster_match:
+                poster = poster_match.group(1)
+        if poster:
+            item.thumbnail_url = urljoin(page_url, unescape(poster).replace("\\/", "/").strip())
+    if not item.duration or not item.views:
+        page_text = soup.get_text(" ", strip=True)
+        if not item.duration:
+            duration_match = DETAIL_DURATION_PATTERN.search(page_text)
+            if duration_match:
+                item.duration = duration_match.group(1)
+        if not item.views:
+            views_match = DETAIL_VIEWS_PATTERN.search(page_text)
+            if views_match:
+                item.views = views_match.group(1)
     # The first plain <source> is shared placeholder media. The per-video
     # signed URL is percent-encoded inside strencode2(...).
     for encoded in ENCODED_SOURCE_PATTERN.findall(html):

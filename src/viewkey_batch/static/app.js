@@ -16,12 +16,16 @@ const state = {
   downloadPollTimer: null,
   selected: new Set(),
   downloadSelected: new Set(),
-  mode: saved.mode || "category",
+  mode: saved.mode === "direct" ? "category" : (saved.mode || "category"),
   activeView: saved.activeView || "catalog",
   category: saved.category || "latest",
   page: Number(saved.page) || 1,
   pagination: {has_previous: false, has_next: false},
   browseRequest: 0,
+  resolveRequest: 0,
+  resolveTimer: null,
+  lastResolvedKey: "",
+  pendingResolveKey: "",
   animationTimer: null,
   jobId: null,
   jobTimer: null,
@@ -85,12 +89,29 @@ async function api(path, options = {}) {
 // identity 是后端的去重主键；旧数据没有 identity 字段时回退到 viewkey
 const videoKey = (video) => video.identity || video.viewkey;
 
+// 提取用户输入中的 viewkey（支持纯 viewkey、viewkey=... 及视频详情页 URL）
+function extractLookupViewkey(raw, { strictAuto = false } = {}) {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  const paramMatch = text.match(/(?:^|[?&\s])viewkey=([a-zA-Z0-9_-]{6,64})/i);
+  if (paramMatch) return paramMatch[1];
+  if (strictAuto) {
+    // 自动触发时要求纯十六进制且至少包含数字，避免误把普通英文关键词当作 viewkey
+    return /^(?=[0-9a-fA-F]{8,64}$)(?=.*\d)[0-9a-fA-F]+$/.test(text) ? text : "";
+  }
+  return /^[a-zA-Z0-9_-]{6,64}$/.test(text) ? text : "";
+}
+
 function visibleVideos() {
-  const query = $("#searchInput").value.trim().toLowerCase();
+  const rawQuery = $("#searchInput").value.trim();
+  const query = rawQuery.toLowerCase();
+  const lookupKey = extractLookupViewkey(rawQuery).toLowerCase();
   return state.videos.filter(video => {
     const sources = video.sources?.length ? video.sources : [video.source];
     const inSource = state.mode !== "category" || sources.includes(state.category);
-    const matches = !query || `${video.title} ${video.author} ${video.viewkey}`.toLowerCase().includes(query);
+    if (!query) return inSource;
+    const haystack = `${video.title} ${video.author} ${video.viewkey} ${video.page_url || ""}`.toLowerCase();
+    const matches = haystack.includes(query) || (lookupKey && String(video.viewkey || "").toLowerCase().includes(lookupKey));
     return inSource && matches;
   });
 }
@@ -146,6 +167,7 @@ function render(animate = false) {
   $("#selectAll").indeterminate = videos.some(v => state.selected.has(videoKey(v))) && !$("#selectAll").checked;
   $("#emptyState").classList.toggle("hidden", videos.length > 0);
   $("#videoGrid").classList.toggle("hidden", videos.length === 0);
+  $("#pagination")?.classList.toggle("hidden", state.mode === "direct");
 
   const grid = $("#videoGrid");
   const existing = new Map([...grid.children].map(card => [card.dataset.key, card]));
@@ -371,6 +393,45 @@ async function loadCatalog() {
       refreshButton.disabled = false;
       refreshButton.classList.remove("is-loading");
       grid.classList.remove("is-refreshing");
+    }
+  }
+}
+
+async function resolveVideoByQuery(rawQuery) {
+  const text = (rawQuery || "").trim();
+  const lookupKey = extractLookupViewkey(text);
+  if (!lookupKey) return false;
+  const normalizedKey = lookupKey.toLowerCase();
+  const requestId = ++state.resolveRequest;
+  state.pendingResolveKey = normalizedKey;
+  // 使正在进行中的分类浏览请求失效，防止旧响应覆盖解析结果
+  state.browseRequest += 1;
+  const button = $("#searchResolveButton");
+  const grid = $("#videoGrid");
+  if (button) { button.disabled = true; button.textContent = "解析中…"; }
+  grid?.classList.add("is-refreshing");
+  try {
+    const data = await api(`/api/videos/resolve?q=${encodeURIComponent(text)}`);
+    if (requestId !== state.resolveRequest) return true;
+    state.mode = "direct";
+    state.lastResolvedKey = normalizedKey;
+    state.videos = [data.video];
+    state.statuses = {...state.statuses, ...(data.download_status || {})};
+    state.downloadedKeys = new Set([...state.downloadedKeys, ...(data.downloaded_keys || [])]);
+    state.selected.clear();
+    setView("catalog", {replace: true});
+    render(true);
+    toast(`已解析视频：${data.video.title || data.video.viewkey}`);
+    return true;
+  } catch (error) {
+    if (requestId !== state.resolveRequest) return true;
+    toast(error.message, true);
+    return true;
+  } finally {
+    if (requestId === state.resolveRequest) {
+      state.pendingResolveKey = "";
+      if (button) { button.disabled = false; button.textContent = "解析"; }
+      grid?.classList.remove("is-refreshing");
     }
   }
 }
@@ -856,6 +917,9 @@ document.addEventListener("DOMContentLoaded", () => {
   bindAccountControls();
   loadAccount();
   document.querySelectorAll("#categorySection .category-item").forEach(item => item.addEventListener("click", () => {
+    clearTimeout(state.resolveTimer);
+    $("#searchInput").value = "";
+    state.lastResolvedKey = "";
     state.mode = "category";
     state.category = item.dataset.category;
     state.page = 1;
@@ -865,8 +929,79 @@ document.addEventListener("DOMContentLoaded", () => {
     loadCatalog();
   }));
 
-  $("#searchInput").addEventListener("input", () => { render(); setView("catalog", {replace: true}); });
-  $("#refreshButton").addEventListener("click", async () => { await loadCatalog(); await loadDownloads(); });
+  $("#searchBox").addEventListener("submit", async event => {
+    event.preventDefault();
+    clearTimeout(state.resolveTimer);
+    const raw = $("#searchInput").value.trim();
+    if (!raw) {
+      state.lastResolvedKey = "";
+      if (state.mode === "direct") {
+        state.mode = "category";
+        state.selected.clear();
+        await loadCatalog();
+      } else {
+        render();
+      }
+      return;
+    }
+    if (extractLookupViewkey(raw)) {
+      await resolveVideoByQuery(raw);
+      return;
+    }
+    render();
+    setView("catalog", {replace: true});
+    if (visibleVideos().length === 0) {
+      toast("当前页未匹配到关键词；如需联网解析单个视频，请输入 viewkey 或视频链接", true);
+    }
+  });
+
+  $("#searchInput").addEventListener("paste", () => {
+    clearTimeout(state.resolveTimer);
+    setTimeout(() => {
+      const raw = $("#searchInput").value.trim();
+      if (extractLookupViewkey(raw, {strictAuto: true})) {
+        void resolveVideoByQuery(raw);
+      }
+    }, 0);
+  });
+
+  $("#searchInput").addEventListener("input", () => {
+    clearTimeout(state.resolveTimer);
+    const raw = $("#searchInput").value.trim();
+    if (!raw) {
+      state.lastResolvedKey = "";
+      if (state.mode === "direct") {
+        state.mode = "category";
+        state.selected.clear();
+        void loadCatalog();
+        return;
+      }
+      render();
+      setView("catalog", {replace: true});
+      return;
+    }
+    render();
+    setView("catalog", {replace: true});
+    const autoKey = extractLookupViewkey(raw, {strictAuto: true});
+    const normalizedAuto = autoKey.toLowerCase();
+    if (autoKey && normalizedAuto !== state.lastResolvedKey && normalizedAuto !== state.pendingResolveKey) {
+      const hasExact = visibleVideos().some(video => String(video.viewkey || "").toLowerCase() === normalizedAuto);
+      if (!hasExact) {
+        state.resolveTimer = setTimeout(() => {
+          void resolveVideoByQuery($("#searchInput").value);
+        }, 550);
+      }
+    }
+  });
+
+  $("#refreshButton").addEventListener("click", async () => {
+    if (state.mode === "direct" && extractLookupViewkey($("#searchInput").value)) {
+      await resolveVideoByQuery($("#searchInput").value);
+    } else {
+      await loadCatalog();
+    }
+    await loadDownloads();
+  });
   $("#previousPage").addEventListener("click", async () => {
     if (state.page <= 1) return;
     state.page -= 1;

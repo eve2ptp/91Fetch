@@ -655,6 +655,25 @@ def _item_payload(item: VideoItem) -> dict:
     return payload
 
 
+VIEWKEY_QUERY_PATTERN = re.compile(r"(?:^|[?&\s])viewkey=([A-Za-z0-9_-]{6,64})", re.I)
+RAW_VIEWKEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+def parse_video_lookup(query: str, config: SiteConfig) -> tuple[str, str, bool] | None:
+    """从用户输入解析 (viewkey, page_url, prefer_hd)；支持纯 viewkey、viewkey=... 及视频详情页 URL。"""
+    text = query.strip()
+    if not text:
+        return None
+    match = VIEWKEY_QUERY_PATTERN.search(text)
+    if match:
+        viewkey = match.group(1)
+        is_hd = "view_video_hd.php" in text.lower()
+        return viewkey, urljoin(config.base_url, f"/view_video.php?viewkey={quote(viewkey, safe='')}"), is_hd
+    if RAW_VIEWKEY_PATTERN.fullmatch(text):
+        return text, urljoin(config.base_url, f"/view_video.php?viewkey={quote(text, safe='')}"), False
+    return None
+
+
 @app.get("/api/catalog")
 def catalog(category: str | None = None) -> dict:
     with store.lock:
@@ -694,6 +713,48 @@ def browse(category: str = "latest", page: int = 1) -> dict:
         "download_status": statuses,
         "downloaded_keys": sorted(downloaded_keys().intersection(item.identity for item in items)),
         "pagination": pagination_info(response.text, page),
+    }
+
+
+@app.get("/api/videos/resolve")
+def resolve_video(q: str = "") -> dict:
+    """按 viewkey、viewkey=... 或视频详情页 URL 直接联网解析单个视频并加入本地库。"""
+    config = SiteConfig.load(CONFIG_PATH)
+    parsed = parse_video_lookup(q, config)
+    if parsed is None:
+        raise HTTPException(400, "请输入有效的 viewkey、viewkey=... 或视频详情页 URL")
+    viewkey, page_url, is_hd_url = parsed
+    prefer_hd = settings_store.snapshot().prefer_hd or is_hd_url
+    candidate = VideoItem(page_url=page_url, viewkey=viewkey)
+    try:
+        with build_client(config, app_cookies()) as client:
+            crawler = Crawler(client, config)
+            resolved = crawler.resolve(candidate, prefer_hd=prefer_hd)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(404, f"未找到视频 {viewkey}") from exc
+        raise HTTPException(502, f"站点返回 HTTP {exc.response.status_code}，请稍后重试") from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"网络请求失败：{exc}") from exc
+
+    if not resolved.stream_url:
+        raise HTTPException(
+            404,
+            f"未能解析到视频 {viewkey} 的播放地址，请确认 viewkey 是否有效或检查账号登录/邮箱验证状态",
+        )
+
+    resolved.add_source("direct")
+    store.add(resolved)
+    store.save()
+    with store.lock:
+        saved = store.videos[resolved.identity]
+        statuses = dict(store.download_status)
+    return {
+        "video": _item_payload(saved),
+        "download_status": statuses,
+        "downloaded_keys": sorted(downloaded_keys().intersection({saved.identity})),
     }
 
 
