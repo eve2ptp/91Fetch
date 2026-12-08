@@ -154,5 +154,5 @@ class RateLimitedClient:
         raise RuntimeError("unreachable")
 
 
-def build_client(config: SiteConfig, cookies: dict[str, str]) -> RateLimitedClient:
-    return RateLimitedClient(config, cookies, warmup=True)
+def build_client(config: SiteConfig, cookies: dict[str, str], warmup: bool = True) -> RateLimitedClient:
+    return RateLimitedClient(config, cookies, warmup=warmup)

@@ -19,7 +19,7 @@ def test_web_index_loads():
     assert "91Fetch" in response.text
     assert "下载所选" in response.text
     assert "no-store" in response.headers["cache-control"]
-    assert "app.js?v=25" in response.text
+    assert "app.js?v=26" in response.text
     assert "sliderCaptchaWrap" in response.text
     assert "sliderKnob" in response.text
     assert "账号安全" not in response.text
@@ -476,3 +476,60 @@ def test_legacy_image_captcha_fallback_still_works(tmp_path, monkeypatch):
     ).json()
     assert res["ok"] is True
     assert "captcha_input=AB12" in login_post.calls[0].request.content.decode("utf-8")
+
+
+@respx.mock
+def test_verify_login_checks_dynamic_index_php(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n91porn.com\tFALSE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    root_route = respx.get("https://example.test/").mock(
+        return_value=httpx.Response(200, text="<html><title>Chinese homemade video</title></html>")
+    )
+    index_route = respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(200, text='<a href="https://example.test/logout.php">退出</a>')
+    )
+
+    res = client.post("/api/account/verify")
+    assert res.status_code == 200
+    assert res.json() == {
+        "logged_in": True,
+        "has_cookies": True,
+        "cookie_count": 1,
+        "message": "已登录",
+    }
+    assert root_route.call_count == 0
+    assert index_route.call_count == 1
+
+
+@respx.mock
+def test_verify_login_reports_email_verify_hint(tmp_path, monkeypatch):
+    config_file = _write_test_site_config(tmp_path)
+    monkeypatch.setattr(web, "CONFIG_PATH", config_file)
+    monkeypatch.setattr(web, "DATA_DIR", tmp_path)
+    cookies_file = tmp_path / "cookies.txt"
+    cookies_file.write_text(
+        "# Netscape HTTP Cookie File\n91porn.com\tFALSE\t/\tFALSE\t2147483647\tCLIPSHARE\tsess\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web, "COOKIES_PATH", cookies_file)
+
+    respx.get(url__regex=r"^https://example\.test/index\.php\?_vkb=\d+$").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://example.test/email_verify.php"})
+    )
+    respx.get("https://example.test/email_verify.php").mock(
+        return_value=httpx.Response(200, text='<a href="logout.php">退出</a> 请验证邮箱')
+    )
+
+    res = client.post("/api/account/verify")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["logged_in"] is True
+    assert "邮箱验证" in payload["message"]

@@ -686,9 +686,11 @@ function bindAccountControls() {
       if (result.ok) {
         $("#accountPassword").value = "";
         $("#accountCaptcha").value = "";
+        updateAccountStatus({logged_in: true, has_cookies: true, cookie_count: result.cookie_count});
+      } else {
+        loadAccount();
       }
       state.captchaSid = null;
-      loadAccount();
       refreshCaptcha();
     } catch (error) {
       toast(error.message, true);

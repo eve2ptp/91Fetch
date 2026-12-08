@@ -1145,12 +1145,19 @@ def verify_login() -> dict:
     cookies = app_cookies()
     if not cookies:
         return {"logged_in": False, "has_cookies": False, "cookie_count": 0, "message": "尚未登录"}
-    with build_client(config, cookies) as client:
-        response = client.get(urljoin(config.base_url, "/"))
+    # 目标站根路径 `/` 是静态入口页，不含登录态导航；需请求 PHP 动态页 `/index.php` 校验会话
+    verify_url = fresh_listing_url(urljoin(config.base_url, "/index.php"))
+    with build_client(config, cookies, warmup=False) as client:
+        response = client.get(verify_url)
         response.raise_for_status()
     html = response.text
     logged_in = _is_logged_in_html(html)
-    message = "已登录" if logged_in else "Cookie 无效或已过期，请重新登录"
+    if logged_in and "email_verify.php" in str(response.url).lower():
+        message = "已登录（站点提示需先完成邮箱验证）"
+    elif logged_in:
+        message = "已登录"
+    else:
+        message = "Cookie 无效或已过期，请重新登录"
     return {"logged_in": logged_in, "has_cookies": True, "cookie_count": len(cookies), "message": message}
 
 
